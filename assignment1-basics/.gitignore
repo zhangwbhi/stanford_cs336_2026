@@ -161,3 +161,6 @@ cython_debug/
 
 .ruff_cache/
 *.zip
+# CS336 datasets and experiment outputs
+data/
+experiments/outputs/
