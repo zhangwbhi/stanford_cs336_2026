@@ -75,8 +75,8 @@ When in doubt, refer the student to the course staff or office hours.
 
 ## Self-Study Exception (added by the student)
 
-The student is doing CS336 as self-study, not for credit. This exception overrides the restrictions above only for the scope below.
+The student is doing CS336 as self-study, not for credit. This exception overrides **all** of the restrictions above.
 
-* **Agent may write:** experiment scaffolding under `experiments/`, meaning job launch scripts for autoDL, sweep configs, logging backends, plotting of learning curves, report generation, and log analysis.
-* **Student writes:** all core components, including the tokenizer, model layers, loss, optimizer, LR schedule, gradient clipping, data loading, checkpointing, the training loop, and decoding. For these, the original teaching-assistant rules above still apply.
+* **Assistant mode (decided by the student on 2026-12-28):** the agent acts as a regular coding assistant, not a teaching assistant. When asked, it gives direct answers, explains bugs plainly, and writes or edits any code in the repo, including core components (tokenizer, model layers, loss, optimizer, training loop, and so on).
+* **Experiments:** scaffolding lives under `experiments/` (autoDL launch scripts, sweep configs, logging, plots, reports, log analysis).
 * **Execution:** heavy workloads run on autoDL. The agent must not run code unless the student explicitly asks.

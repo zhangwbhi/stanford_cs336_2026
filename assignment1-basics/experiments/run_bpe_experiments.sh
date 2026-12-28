@@ -14,7 +14,11 @@
 #
 # Environment knobs (all optional):
 #   PROFILER=auto|pyspy|cprofile|none   default auto: py-spy if it works, else cProfile
-#   NUM_PROCS=16                        worker processes passed to train_bpe (default: nproc)
+#   NUM_PROCS=16                        worker processes passed to train_bpe (default: the container's
+#                                       CPU quota if one is set, else nproc)
+#   CHUNK_MB=64                         pretokenization chunk size in MiB (default: train_bpe's default);
+#                                       lower it if a run is aborted for running out of memory
+#   ABORT_ON_OOM=1                      0 = keep running when the container's OOM-kill counter rises
 #   DATA_DIR=data                       repo-relative; may be a symlink (on autoDL: data ->
 #                                       /root/autodl-tmp/data/stanford_cs336_2026/assignment1)
 #   OUT_ROOT=experiments/outputs        where run folders go
@@ -25,13 +29,17 @@
 #                                       speedscope -> .json (per-process timelines, speedscope.app)
 #
 # Profiling:
-#   * Phase timers (chunking / pretokenize pool / pair-count setup / merge loop) are always on
-#     inside the Python driver; they are cheap.
+#   * Phase timers are always on inside the Python driver (cheap): pretokenize_file (incl.
+#     find_chunk_boundaries), build_pair_index, and the merge loop (pop_most_frequent_pair,
+#     merge_pair), plus merges/s over time. See the "Phase timing" table in report.md.
 #   * pyspy: samples the whole process tree (main + pretokenization workers), so it shows where
 #     the workers spend time, which cProfile cannot. Install with `uv pip install py-spy`
 #     (or `pip install py-spy`). Needs ptrace permission; autoDL containers run as root and
 #     usually allow it. If it doesn't work, the script falls back to cProfile.
 #   * cprofile: main process only; deterministic, higher overhead in the merge loop.
+#
+# Memory: the driver logs RSS against the container's memory limit every 30 s and, if the
+# container's OOM-kill counter rises, kills the workers and exits with code 3 (reported below).
 #
 # Each run writes to $OUT_ROOT/bpe_<target>/<timestamp>/ and updates a `latest` symlink.
 # Long runs: launch inside tmux/screen, or
@@ -43,7 +51,24 @@ REPO="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$REPO"
 
 PROFILER="${PROFILER:-auto}"
-NUM_PROCS="${NUM_PROCS:-$(nproc)}"
+# nproc often reports the host's cores inside a container; prefer the CFS quota when it is lower.
+cpu_quota() {
+  local q="" p=""
+  if [[ -r /sys/fs/cgroup/cpu.max ]]; then
+    read -r q p < /sys/fs/cgroup/cpu.max
+  elif [[ -r /sys/fs/cgroup/cpu/cpu.cfs_quota_us ]]; then
+    q="$(cat /sys/fs/cgroup/cpu/cpu.cfs_quota_us)"; p="$(cat /sys/fs/cgroup/cpu/cpu.cfs_period_us)"
+  fi
+  if [[ "$q" =~ ^[0-9]+$ && "$p" =~ ^[0-9]+$ ]] && (( q > 0 && p > 0 )); then echo $(( (q + p - 1) / p )); fi
+}
+default_procs() {
+  local n c
+  n="$(nproc)"; c="$(cpu_quota)"
+  if [[ -n "$c" ]] && (( c < n )); then echo "$c"; else echo "$n"; fi
+}
+NUM_PROCS="${NUM_PROCS:-$(default_procs)}"
+CHUNK_MB="${CHUNK_MB:-}"
+ABORT_ON_OOM="${ABORT_ON_OOM:-1}"
 DATA_DIR="${DATA_DIR:-data}"
 # Fail early on a dangling symlink (e.g. autodl-tmp not mounted) instead of a confusing wget/mkdir error.
 if [[ -L "$DATA_DIR" && ! -d "$DATA_DIR" ]]; then
@@ -131,16 +156,18 @@ run_one() {  # run_one <target> <input> <vocab_size>
   ln -sfn "$(basename "$out")" "$base/latest"
 
   {
-    echo "target=$target input=$input vocab_size=$vocab num_procs=$NUM_PROCS profiler=$PROFILER"
+    echo "target=$target input=$input vocab_size=$vocab num_procs=$NUM_PROCS chunk_mb=${CHUNK_MB:-default} profiler=$PROFILER"
     echo "host=$(hostname) date=$(date -Is)"
     echo "git=$(git rev-parse --short HEAD 2>/dev/null || echo n/a)"
     echo "python=$("$PY" -V 2>&1)"
     echo "data_dir=$DATA_DIR -> $DATA_REAL"
-    echo "nproc=$(nproc)"; free -h; df -h "$DATA_REAL" "$OUT_ROOT" 2>/dev/null || true
+    echo "nproc=$(nproc) cpu_quota=$(cpu_quota || true) num_procs=$NUM_PROCS"; free -h; df -h "$DATA_REAL" "$OUT_ROOT" 2>/dev/null || true
   } > "$out/env.txt"
 
   local args=(--input "$input" --name "$target" --vocab-size "$vocab" --num-processes "$NUM_PROCS"
               --out-dir "$out" --profiler-label "$PROFILER")
+  [[ -n "$CHUNK_MB" ]] && args+=(--chunk-mb "$CHUNK_MB")
+  [[ "$ABORT_ON_OOM" == 0 ]] && args+=(--no-abort-on-oom)
   local cmd=("$PY" "$DRIVER" "${args[@]}")
 
   case "$PROFILER" in
@@ -158,10 +185,22 @@ run_one() {  # run_one <target> <input> <vocab_size>
   "${cmd[@]}" 2> >(tee "$out/stderr.log" >&2) || status=$?
   local dt=$((SECONDS - t0))
 
+  # Don't rely on the exit code alone: when wrapped by py-spy it may not be forwarded.
+  if grep -q "run aborted after an OOM kill" "$out/run.log" 2>/dev/null; then
+    status=3
+  elif (( status == 0 )) && [[ ! -s "$out/report.md" ]]; then
+    log "!!! exit code was 0 but no report.md was written"
+    status=1
+  fi
+
   if (( status != 0 )); then
     log "!!! $target FAILED (exit $status) after ${dt}s; see $out/run.log and $out/stderr.log"
-    if (( status == 137 )) || dmesg 2>/dev/null | tail -n 50 | grep -qi "killed process"; then
-      log "!!! looks like an OOM kill. Last memory lines from run.log:"
+    local oom_events
+    oom_events="$(grep -h "^oom_kill " /sys/fs/cgroup/memory.events /sys/fs/cgroup/memory/memory.oom_control 2>/dev/null | head -n1 || true)"
+    if (( status == 3 || status == 137 )); then
+      log "!!! out-of-memory: the run was aborted or killed (container ${oom_events:-oom_kill n/a})."
+      log "!!! retry with a smaller CHUNK_MB (current: ${CHUNK_MB:-default}) or fewer NUM_PROCS."
+      log "!!! last memory lines from run.log:"
       grep "\[mem" "$out/run.log" | tail -n 5 || true
     fi
     return "$status"
@@ -173,15 +212,18 @@ run_one() {  # run_one <target> <input> <vocab_size>
 }
 
 # ----------------------------------------------------------------------------- main
-(( $# > 0 )) || { sed -n '2,40p' "$0"; exit 1; }
+# no target: print the header comment block as usage
+(( $# > 0 )) || { awk 'NR > 1 && /^#/ { sub(/^# ?/, ""); print; next } NR > 1 { exit }' "$0"; exit 1; }
 
 resolve_python
 needs_profiler=0
 for t in "$@"; do [[ "$t" != download ]] && needs_profiler=1; done
 (( needs_profiler )) && resolve_profiler
 
-log "python=$PY profiler=$PROFILER num_procs=$NUM_PROCS data=$DATA_DIR (-> $DATA_REAL) out=$OUT_ROOT"
-log "memory: $(free -h | awk '/Mem:/ {print $7 " available of " $2}')"
+log "python=$PY profiler=$PROFILER num_procs=$NUM_PROCS chunk_mb=${CHUNK_MB:-default} data=$DATA_DIR (-> $DATA_REAL) out=$OUT_ROOT"
+mem_limit="$(cat /sys/fs/cgroup/memory.max 2>/dev/null || cat /sys/fs/cgroup/memory/memory.limit_in_bytes 2>/dev/null || echo n/a)"
+[[ "$mem_limit" =~ ^[0-9]+$ ]] && mem_limit="$(( mem_limit / 1024**3 )) GiB"
+log "memory: container limit $mem_limit (free -h reports the host: $(free -h | awk '/Mem:/ {print $2}'))"
 
 failed=()
 for target in "$@"; do
