@@ -1,182 +1,152 @@
 import regex as re
 from tqdm import tqdm
-from queue import Empty
-from collections import Counter
-from multiprocessing import Queue, Manager, Process
+from collections import Counter, defaultdict
+from multiprocessing import Pool
 from cs336_basics.pretokenization_example import find_chunk_boundaries
 
 PAT = r"""'(?:[sdmt]|ll|ve|re)| ?\p{L}+| ?\p{N}+| ?[^\s\p{L}\p{N}]+|\s+(?!\S)|\s+"""
+COMPILED_PAT = re.compile(PAT)
 
 def str2bytes(s: str) -> tuple[bytes, ...]:
     return tuple(bytes([b]) for b in s.encode("utf-8"))
 
-def convert_special_tokens_to_bytes(
-        special_tokens: list[str]
-) -> list[bytes]:
-    return [
-        st.encode("utf-8") for st in special_tokens
-    ]
-
 def initialize_vocab(
-        special_tokens: list[bytes]
+        special_tokens: list[str]
 ) -> dict[int, bytes]:
-
-
+    offset = len(special_tokens)
     vocab = {
-        i + len(special_tokens): bytes([i]) for i in range(256)
+        i: st.encode("utf-8") for i, st in enumerate(special_tokens)
     }
-
-    for i, st in enumerate(special_tokens):
-        vocab[i] = st
-
+    for i in range(256):
+        vocab[i + offset] = bytes([i])
     return vocab
 
 
-def split_text_by_special_tokens(
-        text: str,
-        special_tokens: list[str],
-) -> list[str]:
-    if len(special_tokens) == 0:
+def split_text_by_special_tokens(text: str, special_tokens: list[str]) -> list[str]:
+    if not special_tokens:
         return [text]
-    special_tokens_sorted = sorted(
-        special_tokens, key=len, reverse=True
-    )
+    special_tokens_sorted = sorted(special_tokens, key=len, reverse=True)
     pattern = "|".join(re.escape(t) for t in special_tokens_sorted)
-    return re.split(f"({pattern})", text)
-
-def update_pair2pretoken(
-        pretoken: tuple[bytes],
-        pair2pretoken: dict[tuple[bytes], set[tuple[bytes]]]
-) -> None:
-    for l, r in zip(pretoken[:-1], pretoken[1:]):
-        pair2pretoken[(l, r)].add(pretoken)
-
+    return re.split(pattern, text)
 
 
 def pre_tokenize(
         text: str,
-        special_tokens: list[str],
-) -> tuple[Counter[tuple[bytes], int], dict[tuple[bytes], set[tuple[bytes]]]]:
-    pretoken_counter = Counter()
-    pair2pretoken = dict()
-    chunks = split_text_by_special_tokens(text, special_tokens)
-    for chunk in chunks:
-        for match in re.finditer(PAT, chunk):
-            pretoken = str2bytes(match.group(0))
-            pretoken_counter[pretoken] += 1
-            update_pair2pretoken(pair2pretoken, pretoken)
-
-    return pretoken_counter, pair2pretoken
-
-
-
-
-
-
-
-def get_most_frequent_pair(pairs_counts: dict[tuple[bytes], int]):
-    return max(pairs_counts.items(), key=lambda x: (x[1], x[0]))[0]
+        special_tokens: list[str]
+) -> Counter[tuple[bytes, ...]]:
+    pretoken_counter: Counter[tuple[bytes, ...]] = Counter()
+    for chunk in split_text_by_special_tokens(text, special_tokens):
+        if not chunk:
+            continue
+        for match in COMPILED_PAT.finditer(chunk):
+            pretoken_counter[str2bytes(match.group(0))] += 1
+    return pretoken_counter
 
 def pre_tokenize_worker(
-        input_path: str,
-        special_tokens: list[str],
-        start: int,
-        end: int,
-        queue: Queue
-):
+        args: tuple[str, list[str], int, int]
+) -> Counter[tuple[bytes, ...]]:
+    input_path, special_tokens, start, end = args
     with open(input_path, "rb") as f:
         f.seek(start)
         text = f.read(end - start).decode("utf-8", errors="ignore")
-
-    pretoken_counter, pair2pretoken = pre_tokenize(text, special_tokens)
-    queue.put((pretoken_counter, pair2pretoken))
+    return pre_tokenize(text, special_tokens)
 
 
-def merge_pair(pretoken_counter: Counter, pairs_counts: dict[tuple[bytes], int], pair2pretoken: dict[tuple[bytes], set[tuple[bytes]]], most_frequent_pair: tuple[bytes]) -> None:
-    for pretoken in pair2pretoken[most_frequent_pair]:
-        num_pretoken = pretoken_counter[pretoken]
+def get_most_frequent_pair(pairs_counts: defaultdict[tuple[bytes, bytes], int]) -> tuple[bytes, bytes]:
+    return max(pairs_counts.items(), key=lambda x: (x[1], x[0]))[0]
+
+
+def merge_pair(
+        pretoken_counter: Counter[tuple[bytes, ...]],
+        pairs_counts: defaultdict[tuple[bytes, bytes], int],
+        pair2pretoken: defaultdict[tuple[bytes, bytes], set[tuple[bytes, ...]]],
+        most_frequent_pair: tuple[bytes, bytes]
+) -> None:
+    pretokens = list(pair2pretoken[most_frequent_pair])
+
+    for pt in pretokens:
+        count = pretoken_counter.pop(pt)
+
+    # 1. remove pairs affected by pretoken from pair2pretoken and pairs_counts
+        for l, r in zip(pt[:-1], pt[1:]):
+            pairs_counts[(l, r)] -= count
+            if pairs_counts[(l, r)] <= 0:
+                del pairs_counts[(l, r)]
+            pair2pretoken[(l, r)].discard(pt)
+    # 2. build merged pretoken
         new_pretoken = []
-        i = 0
-        while i < len(pretoken):
-            if i < len(pretoken) - 1 and (pretoken[i], pretoken[i + 1]) == most_frequent_pair:
-                    if len(new_pretoken) > 0:
-                        pre_pair = (new_pretoken[-1], pretoken[i])
-                        pairs_counts[pre_pair] -= num_pretoken
-                        updated_pre_pair = (new_pretoken[-1], most_frequent_pair[0] + most_frequent_pair[1])
-                        pairs_counts[updated_pre_pair] = pairs_counts.get(updated_pre_pair, 0) + num_pretoken
-                    if i + 2 < len(pretoken):
-                        post_pair = (pretoken[i + 1], pretoken[i + 1])
-                        pairs_counts[post_pair] -= num_pretoken
-                        updated_post_pair = (most_frequent_pair[0] + most_frequent_pair[1], pretoken[i + 2])
-                        pairs_counts[updated_post_pair] = pairs_counts.get(updated_post_pair, 0) + num_pretoken
-                    new_pretoken.append(most_frequent_pair[0] + most_frequent_pair[1])
-                    i += 2
+        i, n = 0, len(pt)
+        while i < n:
+            if i + 1 < n and (pt[i], pt[i + 1]) == most_frequent_pair:
+                new_pretoken.append(pt[i] + pt[i + 1])
+                i += 2
             else:
-                new_pretoken.append(pretoken[i])
+                new_pretoken.append(pt[i])
                 i += 1
         new_pretoken = tuple(new_pretoken)
+
+    # 3. update data structures:
+    #   3.1 pretoken_counter
+    #   3.2 pairs_counts
+    #   3.3 pairs2pretoken
+        pretoken_counter[new_pretoken] += count
+
         for l, r in zip(new_pretoken[:-1], new_pretoken[1:]):
+            pairs_counts[(l, r)] += count
             pair2pretoken[(l, r)].add(new_pretoken)
-    del pair2pretoken[most_frequent_pair]
-    del pairs_counts[most_frequent_pair]
+
+    # 4. remove most_frequent_pair
+    pair2pretoken.pop(most_frequent_pair, None)
+    pairs_counts.pop(most_frequent_pair, None)
 
 
 
-def train_bpe(input_path: str, vocab_size: int, special_tokens: list[str], **kwargs,) -> tuple[dict[int, bytes], list[tuple[bytes, bytes]]]:
-    special_tokens_bytes = convert_special_tokens_to_bytes(special_tokens)
-    vocab = initialize_vocab(special_tokens_bytes)
 
+
+
+
+
+
+
+
+def train_bpe(
+        input_path: str,
+        vocab_size: int,
+        special_tokens: list[str],
+        **kwargs,
+) -> tuple[dict[int, bytes], list[tuple[bytes, bytes]]]:
+    vocab = initialize_vocab(special_tokens)
     merges: list[tuple[bytes, bytes]] = []
+    num_processes = kwargs.get("num_processes", 8)
 
+    split_token = special_tokens[0].encode("utf-8") if special_tokens else b"<|endoftext|>"
     with open(input_path, "rb") as f:
-        chunk_boundaries = find_chunk_boundaries(f, kwargs.get("num_processes", 8), b"<|endoftext|>")
+        chunk_boundaries = find_chunk_boundaries(f, num_processes, split_token)
 
-    manager = Manager()
-    queue = manager.Queue()
-    processes = []
+    worker_args =[
+        (input_path, special_tokens, start, end) for start, end in zip(chunk_boundaries[:-1], chunk_boundaries[1:])
+    ]
 
-    for start, end in zip(chunk_boundaries[:-1], chunk_boundaries[1:]):
-        p = Process(
-            target=pre_tokenize_worker,
-            args=(input_path, special_tokens, start, end, queue)
-        )
+    pretoken_counter: Counter[tuple[bytes, ...]] = Counter()
+    with Pool(processes=num_processes) as pool:
+        for pc in pool.map(pre_tokenize_worker, worker_args):
+            pretoken_counter.update(pc)
 
+    pairs_counts: defaultdict[tuple[bytes, bytes], int] = defaultdict(int)
+    pair2pretoken: defaultdict[tuple[bytes, bytes], set[tuple[bytes, ...]]] = defaultdict(set)
 
-    pretoken_counter = Counter()
-    pair2pretoken = dict()
+    for pretoken, count in pretoken_counter.items():
+        for l, r in zip(pretoken[:-1], pretoken[1:]):
+            pairs_counts[(l, r)] += count
+            pair2pretoken[(l, r)].add(pretoken)
 
-    for _ in range(len(processes)):
-        try:
-            pc, p2p = queue.get(timeout=20)
-            pretoken_counter += pc
-            pair2pretoken = {
-                p: pair2pretoken.get(p, set()) | p2p.get(p, set())
-                for p in pair2pretoken.keys() | p2p.keys()
-            }
-
-        except Empty:
-            print("WARNING: one or more subprocesses returned NO results!")
-
-    pairs_counts = {
-        sum(pretoken_counter[pretoken] for pretoken in pair2pretoken[p]) for p in pair2pretoken
-    }
-
-    for _ in tqdm(range(vocab_size - len(vocab))):
-        most_frequent_pair = get_most_frequent_pair(pairs_counts)
-        vocab[most_frequent_pair[0] + most_frequent_pair[1]] = len(vocab)
+    num_merges = vocab_size - len(vocab)
+    for _ in tqdm(range(num_merges)):
+        if not pairs_counts:
+            break
+        most_frequent_pair =get_most_frequent_pair(pairs_counts)
+        vocab[len(vocab)] = most_frequent_pair[0] + most_frequent_pair[1]
         merges.append(most_frequent_pair)
         merge_pair(pretoken_counter, pairs_counts, pair2pretoken, most_frequent_pair)
 
-
     return vocab, merges
-
-
-
-
-
-
-
-
-
-
-
