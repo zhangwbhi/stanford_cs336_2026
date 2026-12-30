@@ -660,6 +660,10 @@ def main() -> None:
     log.info(f"processes   : {args.num_processes}   chunk: {fmt_bytes(chunk_bytes) if chunk_bytes else 'n/a'}   profiler: {profiler}")
     log.info(f"out_dir     : {args.out_dir}")
 
+    # Before training: a subprocess forked from a large main process would inherit its RSS and
+    # pollute ru_maxrss of children (RUSAGE_CHILDREN) with a bogus "largest worker" value.
+    commit = git_commit()
+
     timer = PhaseTimer(tb).install()
     log.info(f"phase timers: wrapped {timer.wrapped}; missing {timer.missing}")
 
@@ -698,7 +702,7 @@ def main() -> None:
 
     metrics = {
         "timestamp": datetime.now().isoformat(timespec="seconds"),
-        "git_commit": git_commit(),
+        "git_commit": commit,
         "config": {
             "name": name,
             "input": str(args.input),
