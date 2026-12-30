@@ -5,8 +5,9 @@
 # Usage (from anywhere; paths are resolved relative to assignment1-basics/):
 #   bash experiments/run_tokenizer_experiments.sh <target> [<target> ...]
 #
-# Targets:
-#   smoke         small (a)-(c) + encode TinyStories valid      (about a minute; checks the pipeline)
+# Targets (every target except `report` first finds both tokenizers, training any that is missing):
+#   tokenizers    only find / train the tokenizers
+#   smoke       small (a)-(c) + encode TinyStories valid      (about a minute; checks the pipeline)
 #   analyze       (a) compression ratios, (b) OWT under the TinyStories tokenizer, (c) throughput
 #   encode-valid  (d) TinyStories valid + OWT valid -> uint16 .npy  (minutes)
 #   encode-train  (d) TinyStories train + OWT train -> uint16 .npy  (the long part)
@@ -19,8 +20,9 @@
 # Token arrays go to $TOKENIZED_DIR/{ts,owt}_{train,valid}.npy (+ a .json with stats next to each).
 #
 # Tokenizers: each directory must hold vocab.pkl and merges.pkl (written by run_bpe_experiments.sh).
-#   TS_TOK=dir      default: first of experiments/outputs/bpe_tinystories/latest
-#   OWT_TOK=dir     default: first of experiments/outputs/bpe_owt/latest, experiments/outputs/autodl_owt/latest
+#   TS_TOK=dir      default: first that has the files of experiments/outputs/bpe_tinystories/latest,
+#                   then experiments/outputs/bpe_tinystories/<timestamp>/ (newest first)
+#   OWT_TOK=dir     default: same search under experiments/outputs/bpe_owt/, then experiments/outputs/autodl_owt/latest
 #   TRAIN_MISSING=1 if a tokenizer is not found, train it with run_bpe_experiments.sh (PROFILER=none).
 #                   TinyStories takes under a minute on 16 CPUs, OWT about 12 min. 0 = fail instead.
 #
@@ -129,9 +131,15 @@ resolve_tok() {  # resolve_tok <var> <bpe target> <candidate>...; sets <var> or 
   printf -v "$var" '%s' "$(readlink -f "$d")"
 }
 
-tokenizers() {
-  resolve_tok TS_TOK tinystories experiments/outputs/bpe_tinystories/latest
-  resolve_tok OWT_TOK owt experiments/outputs/bpe_owt/latest experiments/outputs/autodl_owt/latest
+runs_newest_first() {  # run folders of a BPE target, newest first (folder names are timestamps)
+  ls -1d "experiments/outputs/bpe_$1"/2*/ 2>/dev/null | sort -r || true
+}
+
+tokenizers() {  # idempotent: resolve_tok returns at once when the variable is already set
+  # shellcheck disable=SC2046
+  resolve_tok TS_TOK tinystories experiments/outputs/bpe_tinystories/latest $(runs_newest_first tinystories)
+  # shellcheck disable=SC2046
+  resolve_tok OWT_TOK owt experiments/outputs/bpe_owt/latest $(runs_newest_first owt) experiments/outputs/autodl_owt/latest
 }
 
 # ----------------------------------------------------------------------------- steps
@@ -186,8 +194,8 @@ run_smoke() {
 # ----------------------------------------------------------------------------- main
 (( $# > 0 )) || { awk 'NR > 1 && /^#/ { sub(/^# ?/, ""); print; next } NR > 1 { exit }' "$0"; exit 1; }
 for t in "$@"; do
-  case "$t" in smoke|analyze|encode-valid|encode-train|encode|all|report) ;;
-    *) die "unknown target '$t' (smoke|analyze|encode-valid|encode-train|encode|all|report)" ;;
+  case "$t" in tokenizers|smoke|analyze|encode-valid|encode-train|encode|all|report) ;;
+    *) die "unknown target '$t' (tokenizers|smoke|analyze|encode-valid|encode-train|encode|all|report)" ;;
   esac
 done
 
@@ -213,8 +221,17 @@ log "run folder: $RUN_DIR | token arrays: $TOKENIZED_DIR | git $(git rev-parse -
   free -h; df -h "$(readlink -f "$DATA_DIR")" 2>/dev/null || true
 } > "$RUN_DIR/env.txt"
 
+# Tokenizers first, before any experiment: a missing one (e.g. TinyStories on a fresh container)
+# is trained here, so a failure shows up at once rather than after other steps.
+# (The BPE runner downloads its own training data if it is missing.)
+log "=== tokenizers"
+tokenizers
+log "TS_TOK=$TS_TOK"
+log "OWT_TOK=$OWT_TOK"
+
 for t in "$@"; do
   case "$t" in
+    tokenizers)   ;;
     smoke)        run_smoke ;;
     analyze)      run_analyze --extra-docs "$EXTRA_DOCS" --throughput-mb "$THROUGHPUT_MB" ;;
     encode-valid) run_encode_valid ;;
