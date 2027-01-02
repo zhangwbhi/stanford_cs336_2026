@@ -81,7 +81,6 @@ def main() -> None:
     assert args.eval_every % args.log_every == 0 and args.ckpt_every % args.log_every == 0, \
         "--eval-every and --ckpt-every must be multiples of --log-every"
     torch.manual_seed(args.seed)
-    np.random.seed(args.seed)  # get_batch samples with np.random
     if args.precision != "fp32" and args.device.startswith("cuda"):  # the handout warns against TF32 on mps
         torch.set_float32_matmul_precision("high")
     out = Path(args.out_dir)
@@ -93,6 +92,7 @@ def main() -> None:
     opt = AdamW(model.parameters(), lr=args.lr_max, weight_decay=args.weight_decay,
                 betas=(args.beta1, args.beta2), eps=args.eps)
     start = load_checkpoint(args.resume, model, opt) if args.resume else 0
+    np.random.seed(args.seed + start)  # get_batch samples with np.random; a resumed run draws new batches
 
     # Everything needed to reproduce / compare the run, next to its log.
     meta = {
@@ -148,7 +148,8 @@ def main() -> None:
             train_loss = loss.item()  # waits for the GPU, so train_time is accurate at every log point
             train_time += time.time() - t_step
             log(iter=step, train_loss=train_loss, lr=lr)
-            if not math.isfinite(train_loss):
+            # Diverged: NaN/inf, or after warmup worse than guessing uniformly over the vocabulary.
+            if not math.isfinite(train_loss) or (step > args.warmup_iters and train_loss > math.log(args.vocab_size) + 1):
                 log(iter=step, diverged=True)
                 break
         else:
