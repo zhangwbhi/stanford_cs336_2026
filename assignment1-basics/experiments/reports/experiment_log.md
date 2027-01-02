@@ -20,6 +20,8 @@ Deliverable: `experiment_log` (handout section 7.1). This file is the log of eve
 **`experiments/runs.py`** compares runs:
 - `table RUN...` prints the rows for the table below.
 - `plot RUN... -o fig.png` draws loss against steps and against training time, side by side. Add `--ymax` to stop a diverged run from squashing the rest.
+- `plot SWEEP_DIR -o fig.png --watch 60` redraws the figure every 60 s while a sweep runs, and picks up runs that start later. Open the PNG in JupyterLab and refresh it to see live curves.
+- A `RUN` argument can be one run folder, or a sweep folder whose subfolders are runs.
 
 ## Runs
 
